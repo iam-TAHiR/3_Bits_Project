@@ -3232,21 +3232,3 @@ def test_all_pdf_reports(
         "results": results,
         "output_dir": output_dir
     }
-
-import os
-DB_PATH = r"D:\rayan\asha_sakhi_v7.0\2-bits\backend\asha_data.db"
-
-print("Database exists:", os.path.isfile(DB_PATH))
-print("Absolute path:", os.path.abspath(DB_PATH))
-
-if not os.path.isfile(DB_PATH):
-    raise FileNotFoundError(f"Database not found: {DB_PATH}")
-"""
-result = test_all_pdf_reports(
-    db_path=DB_PATH,
-    output_dir="pdf_test_output"
-)
-
-print("\n========== PDF TEST SUMMARY ==========")
-print(result)
-"""

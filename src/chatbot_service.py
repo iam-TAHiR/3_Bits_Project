@@ -13,13 +13,23 @@ from typing import Any, Dict, List, Optional
 try:
     from src.prioritization import compute_all_priorities
     from src.voice_service import detect_emergency_indicators, parse_voice_transcript
-    from src.voice_action_service import prepare_action_preview
+    from src.voice_action_service import (
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+        prepare_action_preview,
+        resolve_beneficiary,
+    )
     from src.multilingual_nlp import detect_script_language
     from src.sarvam_service import SarvamSpeechService
 except ImportError:
     from prioritization import compute_all_priorities
     from voice_service import detect_emergency_indicators, parse_voice_transcript
-    from voice_action_service import prepare_action_preview
+    from voice_action_service import (
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+        prepare_action_preview,
+        resolve_beneficiary,
+    )
     from multilingual_nlp import detect_script_language
     from sarvam_service import SarvamSpeechService
 
@@ -467,8 +477,37 @@ def handle_chat_message(
             "tts_text": f"You have {pending_cnt} pending visits across {summary['total_households']} households.",
         }, detected_lang)
 
-    # Beneficiary register overview or selected beneficiary ("Tell me about the beneficiaries in my register", "beneficiary I am viewing", "due for another visit")
-    if any(p in low for p in ("beneficiar", "i am viewing", "due for another visit", "this mother", "this child")):
+    # Beneficiary register overview or selected beneficiary (only for informational questions, never workflow entry)
+    is_workflow_entry = any(
+        p in low
+        for p in (
+            "general checkup", "checkup", "we are here for", "here for",
+            "record a visit", "record the visit", "plan a visit", "schedule",
+            "register", "mark ", "reschedule", "cancel",
+        )
+    )
+    if not is_workflow_entry and any(p in low for p in ("beneficiar", "i am viewing", "due for another visit", "this mother", "this child")):
+        spoken_id = extract_spoken_beneficiary_id(raw_q) or extract_spoken_beneficiary_id(q)
+        spoken_name = extract_spoken_person_name(q)
+        if spoken_id or spoken_name:
+            res = resolve_beneficiary(
+                conn,
+                q,
+                context_ben_id=None,
+                spoken_id_override=spoken_id,
+                spoken_name_override=spoken_name,
+            )
+            if res["status"] != "resolved":
+                return _finalize_multilingual_response({
+                    "success": True,
+                    "intent": "beneficiary_validation_error",
+                    "response": res["error"],
+                    "source": "SAKHI Authoritative Database Lookup",
+                }, detected_lang)
+            sel_ben_id = res["beneficiary"]["beneficiary_id"]
+        elif active_screen not in ("household-detail", "maternal-detail", "vaccine-detail"):
+            sel_ben_id = None
+
         if sel_ben_id:
             target = next((h for h in households if h["beneficiary_id"].lower() == sel_ben_id.lower()), None)
             if target:
@@ -505,7 +544,13 @@ def handle_chat_message(
         }, detected_lang)
 
     # 3. Check if query is a Controlled Workflow Action request
-    parsed = parse_voice_transcript(q, current_draft=current_draft, beneficiary_id=beneficiary_id)
+    detail_ctx_ben_id = sel_ben_id if active_screen in ("household-detail", "maternal-detail", "vaccine-detail") else None
+    parsed = parse_voice_transcript(
+        q,
+        context_screen=active_screen,
+        current_draft=current_draft,
+        beneficiary_id=detail_ctx_ben_id,
+    )
     if parsed.get("intent") in (
         "register_mother", "register_child", "correct_draft",
         "record_visit", "schedule_followup", "complete_followup",

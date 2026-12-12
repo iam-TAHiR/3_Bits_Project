@@ -8,6 +8,19 @@ from datetime import date, timedelta
 import re
 from typing import Any, Dict, List, Optional
 
+try:
+    from src.voice_action_service import (
+        extract_concise_action_note,
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+    )
+except ImportError:
+    from voice_action_service import (
+        extract_concise_action_note,
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+    )
+
 
 WORD_NUMBERS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
@@ -239,6 +252,10 @@ def parse_voice_transcript(
                 }
 
     # 2. Priority Dashboard Queries (skip if clearly an action command like mark/schedule/reschedule/cancel)
+    spoken_id = extract_spoken_beneficiary_id(text)
+    spoken_name = extract_spoken_person_name(text) or _extract_name(text)
+    effective_ctx_ben_id = None if (spoken_id or spoken_name) else beneficiary_id
+
     is_action_verb = low.startswith(("mark ", "schedule ", "reschedule ", "cancel ", "complete "))
     if not is_action_verb and any(p in low for p in (
         "which households", "need attention", "overdue households", "why is",
@@ -248,8 +265,9 @@ def parse_voice_transcript(
         return {
             "intent": "priority_query",
             "query": text,
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
             "original_transcript": text,
             "emergency": emergency,
         }
@@ -263,7 +281,13 @@ def parse_voice_transcript(
     has_natural_mother = bool(re.search(r"\b(mother\s+name\s+is|pregnant\s+woman\s+named)\b", low))
     has_natural_child = bool(re.search(r"\b(child\s+named|baby\s+named|child\s+name\s+is)\b", low))
     if has_reg_verb or has_natural_mother or has_natural_child:
-        is_child = (has_natural_child or any(w in low for w in ("child", "baby", "boy", "girl", "months old", "vaccination status"))) and "pregnant" not in low and not has_natural_mother
+        in_vaccine_ctx = context_screen in ("vaccine-list", "vaccine-detail", "vaccine-form")
+        in_maternal_ctx = context_screen in ("maternal-list", "maternal-detail", "maternal-form")
+        is_child = (
+            has_natural_child
+            or any(w in low for w in ("child", "baby", "boy", "girl", "months old", "vaccination status"))
+            or (in_vaccine_ctx and not has_natural_mother and "pregnant" not in low)
+        ) and "pregnant" not in low and not has_natural_mother and not (in_maternal_ctx and not has_natural_child)
         name = _extract_name(text)
         if not name:
             m_nm = re.search(r"(?i:mother\s+name\s+is|child\s+name\s+is|pregnant\s+woman\s+named|child\s+named)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)", text)
@@ -319,8 +343,9 @@ def parse_voice_transcript(
     if any(p in low for p in ("mark ", "completed", "complete the visit", "complete follow")) and not low.startswith("show"):
         return {
             "intent": "complete_followup",
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
             "original_transcript": text,
             "emergency": emergency,
         }
@@ -329,8 +354,9 @@ def parse_voice_transcript(
         dt = resolve_relative_date(text)
         return {
             "intent": "reschedule_followup",
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
             "due_date": dt.get("date"),
             "date_ambiguous": dt.get("ambiguous"),
             "clarification": dt.get("clarification"),
@@ -341,8 +367,9 @@ def parse_voice_transcript(
     if "cancel" in low and ("follow-up" in low or "followup" in low or "visit" in low):
         return {
             "intent": "cancel_followup",
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
             "original_transcript": text,
             "emergency": emergency,
         }
@@ -351,32 +378,55 @@ def parse_voice_transcript(
         dt = resolve_relative_date(text)
         return {
             "intent": "schedule_followup",
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
-            "due_date": dt.get("date") or (date.today() + timedelta(days=7)).isoformat() if not dt.get("ambiguous") else None,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
+            "due_date": dt.get("date"),
             "date_ambiguous": dt.get("ambiguous"),
             "clarification": dt.get("clarification"),
-            "note": text,
+            "note": extract_concise_action_note(text),
             "original_transcript": text,
             "emergency": emergency,
         }
 
-    # 5. Visit Documentation
-    if any(p in low for p in ("visit to", "record a visit", "record the visit", "plan a visit", "plan visits", "home visit")):
+    # 5. Visit / Checkup / Tab-Aware Documentation
+    is_visit_or_checkup = any(
+        p in low
+        for p in (
+            "visit to", "record a visit", "record the visit", "plan a visit", "plan visits",
+            "home visit", "general checkup", "checkup", "we are here for", "here for",
+        )
+    ) or (
+        bool(spoken_id) and not is_question and any(
+            k in low for k in ("anc", "pnc", "vaccin", "iron", "check", "visit", "follow-up", "followup", "high risk", "high-risk")
+        )
+    )
+    if is_visit_or_checkup and not is_question:
         dt = resolve_relative_date(text)
-        has_followup_req = "follow-up" in low or "followup" in low
-        followup_date = (date.today() + timedelta(days=7)).isoformat() if ("next week" in low and has_followup_req) else dt.get("date")
-        visit_type = "ANC" if ("anc" in low or "iron" in low or "pregnant" in low) else ("Vaccination" if "vaccin" in low else "GENERAL")
-        flag = "S" if emergency else ("M" if any(w in low for w in ("irregular", "fever", "cough", "pain", "missed")) else "N")
+        has_followup_req = "follow-up" in low or "followup" in low or context_screen == "followups"
+        followup_date = dt.get("date") if has_followup_req else None
+        if any(k in low for k in ("antenatal", "anc", "pregnant", "pregnancy", "iron", "ifa")):
+            visit_type = "ANC"
+        elif any(k in low for k in ("postnatal", "pnc", "postpartum", "delivery")):
+            visit_type = "PNC"
+        elif any(k in low for k in ("vaccin", "immuniz")):
+            visit_type = "Vaccination"
+        elif "high risk" in low or "high-risk" in low:
+            visit_type = "HIGH_RISK"
+        else:
+            visit_type = "GENERAL"
+        flag = "S" if emergency else ("H" if ("high risk" in low or "high-risk" in low or "urgent" in low) else "N")
+        intent_name = "schedule_followup" if context_screen == "followups" else "record_visit"
         return {
-            "intent": "record_visit",
-            "target_name": _extract_name(text),
-            "beneficiary_id": beneficiary_id,
+            "intent": intent_name,
+            "spoken_id": spoken_id,
+            "target_name": spoken_name,
+            "beneficiary_id": effective_ctx_ben_id,
             "visit_type": visit_type,
-            "due_date": dt.get("date") or date.today().isoformat(),
+            "due_date": dt.get("date"),
             "followup_requested": has_followup_req,
             "followup_date": followup_date,
-            "note": text,
+            "note": extract_concise_action_note(text),
             "flag": flag,
             "original_transcript": text,
             "emergency": emergency,

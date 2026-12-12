@@ -22,7 +22,13 @@ try:
         detect_emergency_indicators,
         resolve_relative_date,
     )
-    from src.voice_action_service import _find_beneficiary
+    from src.voice_action_service import (
+        _find_beneficiary,
+        extract_concise_action_note,
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+        resolve_beneficiary,
+    )
 except ImportError:
     from voice_service import (
         _extract_address,
@@ -35,7 +41,13 @@ except ImportError:
         detect_emergency_indicators,
         resolve_relative_date,
     )
-    from voice_action_service import _find_beneficiary
+    from voice_action_service import (
+        _find_beneficiary,
+        extract_concise_action_note,
+        extract_spoken_beneficiary_id,
+        extract_spoken_person_name,
+        resolve_beneficiary,
+    )
 
 try:
     from src.multilingual_nlp import detect_script_language, extract_indic_fields
@@ -197,11 +209,54 @@ def extract_for_form_context(
     notes_meta: List[str] = []
     candidate_beneficiaries: List[Dict[str, Any]] = []
     clarification: Optional[str] = None
+    resolved_beneficiary: Optional[Dict[str, Any]] = None
+    beneficiary_status: str = "not_applicable"
+    mismatch: bool = False
+    validation_error: Optional[str] = None
+    can_save: bool = True
+
+    spoken_id = extract_spoken_beneficiary_id(original_text) or extract_spoken_beneficiary_id(text)
+    spoken_name = extract_spoken_person_name(text) or _extract_person_name_for_form(text)
 
     # 1. Maternal / Pregnancy Registration Form (#maternalProfileForm)
     if form_id == "maternalProfileForm":
-        name = _extract_person_name_for_form(text)
-        if name:
+        if spoken_id or ben_id_ctx:
+            res = resolve_beneficiary(
+                conn,
+                text,
+                context_ben_id=ben_id_ctx,
+                entity_filter="mother",
+                spoken_id_override=spoken_id,
+                spoken_name_override=spoken_name,
+            )
+            beneficiary_status = res["status"]
+            if res["status"] == "resolved":
+                ben = res["beneficiary"]
+                resolved_beneficiary = ben
+                extracted["beneficiary_id"] = ben["beneficiary_id"]
+                if ben.get("mother_name"):
+                    extracted.setdefault("motherFormName", ben["mother_name"])
+                if ben.get("address"):
+                    extracted.setdefault("motherFormAddress", ben["address"])
+                if ben.get("preg_mobile"):
+                    extracted.setdefault("motherFormPhone", ben["preg_mobile"])
+                if ben.get("exp_dd"):
+                    extracted.setdefault("motherFormDueDate", ben["exp_dd"])
+                if ben.get("preg_weight") is not None:
+                    extracted.setdefault("motherFormWeight", f"{ben['preg_weight']} kg")
+                if ben.get("preg_blood_grp"):
+                    extracted.setdefault("motherFormBlood", ben["preg_blood_grp"])
+            elif res["status"] in ("not_found", "mismatch"):
+                can_save = False
+                mismatch = res.get("mismatch", False)
+                resolved_beneficiary = res.get("beneficiary")
+                candidate_beneficiaries = res.get("candidates") or []
+                validation_error = res["error"]
+                clarification = res["error"]
+                uncertain.append(res["error"])
+
+        name = _extract_person_name_for_form(text) or (spoken_name if not spoken_id else None)
+        if name and not mismatch:
             extracted["motherFormName"] = name
 
         age = _extract_age_years(text)
@@ -256,8 +311,43 @@ def extract_for_form_context(
 
     # 2. Child Registration Form (#babyProfileForm)
     elif form_id == "babyProfileForm":
-        name = _extract_person_name_for_form(text)
-        if name:
+        if spoken_id or ben_id_ctx:
+            res = resolve_beneficiary(
+                conn,
+                text,
+                context_ben_id=ben_id_ctx,
+                entity_filter="child",
+                spoken_id_override=spoken_id,
+                spoken_name_override=spoken_name,
+            )
+            beneficiary_status = res["status"]
+            if res["status"] == "resolved":
+                ben = res["beneficiary"]
+                resolved_beneficiary = ben
+                extracted["beneficiary_id"] = ben["beneficiary_id"]
+                if ben.get("child_name"):
+                    extracted.setdefault("babyFormName", ben["child_name"])
+                if ben.get("child_gender"):
+                    extracted.setdefault("babyFormGender", ben["child_gender"])
+                if ben.get("child_dob"):
+                    extracted.setdefault("babyFormDOB", ben["child_dob"])
+                if ben.get("address"):
+                    extracted.setdefault("babyFormAddress", ben["address"])
+                if ben.get("child_mother_name") or ben.get("child_father_name"):
+                    extracted.setdefault("babyFormGuardian", ben.get("child_mother_name") or ben.get("child_father_name"))
+                if ben.get("child_blood_grp"):
+                    extracted.setdefault("babyFormBlood", ben["child_blood_grp"])
+            elif res["status"] in ("not_found", "mismatch"):
+                can_save = False
+                mismatch = res.get("mismatch", False)
+                resolved_beneficiary = res.get("beneficiary")
+                candidate_beneficiaries = res.get("candidates") or []
+                validation_error = res["error"]
+                clarification = res["error"]
+                uncertain.append(res["error"])
+
+        name = _extract_person_name_for_form(text) or (spoken_name if not spoken_id else None)
+        if name and not mismatch:
             extracted["babyFormName"] = name
 
         gender = _extract_gender(text)
@@ -292,35 +382,63 @@ def extract_for_form_context(
 
     # 3. Visit / Follow-up Form (#planVisitForm or Visits / Follow-ups screens)
     elif form_id in ("planVisitForm", "visitsRegister", "followupsRegister", "householdDetail"):
-        # Match beneficiary
-        spoken_name = _extract_person_name_for_form(text)
-        matches = _find_beneficiary(conn, spoken_name, ben_id_ctx)
-        if len(matches) == 1:
-            extracted["planVisitBenId"] = matches[0]["beneficiary_id"]
-            extracted["beneficiary_name"] = matches[0]["display_name"]
-        elif len(matches) > 1:
-            candidate_beneficiaries = matches
-            clarification = (
-                "Multiple beneficiaries matched: "
-                + ", ".join(f"{m['display_name']} ({m['beneficiary_id']})" for m in matches)
-                + ". Please select one."
-            )
-        elif spoken_name:
-            uncertain.append(f"No existing record matched '{spoken_name}'; please select household manually")
+        # Stage 3: Authoritative DB Beneficiary Resolution
+        # Never carry a stale context beneficiary ID on list/register tabs
+        effective_ctx_id = ben_id_ctx if form_id in ("planVisitForm", "householdDetail") else None
+        res = resolve_beneficiary(
+            conn,
+            text,
+            context_ben_id=effective_ctx_id,
+            spoken_id_override=spoken_id,
+            spoken_name_override=spoken_name,
+        )
+        beneficiary_status = res["status"]
 
-        # Visit / Follow-up Type mapped to exact <select id="planVisitType"> options
-        if any(k in low for k in ("antenatal", "anc", "pregnant")):
+        if res["status"] == "resolved":
+            ben = res["beneficiary"]
+            resolved_beneficiary = {
+                "beneficiary_id": ben["beneficiary_id"],
+                "display_name": ben["display_name"],
+                "address": ben["address"],
+                "home_status": ben.get("home_status"),
+                "mother_name": ben.get("mother_name"),
+                "child_name": ben.get("child_name"),
+            }
+            extracted["planVisitBenId"] = ben["beneficiary_id"]
+            extracted["beneficiary_name"] = ben["display_name"]
+        else:
+            can_save = False
+            mismatch = res.get("mismatch", False)
+            validation_error = res.get("error")
+            clarification = res.get("error")
+            candidate_beneficiaries = res.get("candidates") or []
+            if res.get("beneficiary"):
+                b = res["beneficiary"]
+                resolved_beneficiary = {
+                    "beneficiary_id": b["beneficiary_id"],
+                    "display_name": b["display_name"],
+                    "address": b["address"],
+                    "home_status": b.get("home_status"),
+                    "mother_name": b.get("mother_name"),
+                    "child_name": b.get("child_name"),
+                }
+            if res.get("error"):
+                uncertain.append(res["error"])
+
+        # Stage 4: Tab-specific structured extraction
+        # Purpose / Type mapped to exact <select id="planVisitType"> options
+        if any(k in low for k in ("antenatal", "anc", "pregnant", "pregnancy")):
             extracted["planVisitType"] = "ANC"
-        elif any(k in low for k in ("postnatal", "pnc", "postpartum")):
+        elif any(k in low for k in ("postnatal", "pnc", "postpartum", "delivery")):
             extracted["planVisitType"] = "PNC"
         elif any(k in low for k in ("vaccin", "immuniz")):
             extracted["planVisitType"] = "Vaccination"
         elif "high risk" in low or "high-risk" in low:
             extracted["planVisitType"] = "HIGH_RISK"
-        elif "visit" in low or "follow-up" in low or "followup" in low:
+        elif any(k in low for k in ("general", "checkup", "check-up", "check up", "visit", "follow-up", "followup", "routine")):
             extracted["planVisitType"] = "GENERAL"
 
-        # Follow-up Due Date (YYYY-MM-DD for <input type="date" id="planVisitDueDate">)
+        # Date (YYYY-MM-DD) — ONLY when explicitly mentioned; never assumed
         in_days = _extract_in_n_days(text, ref_date=today)
         if in_days:
             extracted["planVisitDueDate"] = in_days.isoformat()
@@ -329,44 +447,55 @@ def extract_for_form_context(
             if dt.get("date"):
                 extracted["planVisitDueDate"] = dt["date"]
             elif dt.get("ambiguous"):
-                uncertain.append("Follow-up date phrase is ambiguous; please pick exact date")
+                uncertain.append("Date phrase is ambiguous; please pick an exact date")
 
-        # Note / Observations (preserve exact BP, symptoms, feeling better without over-diagnosing)
-        extracted["planVisitNote"] = text
+        # Concise Action Note (strip beneficiary intro, ID, and conversational filler)
+        concise_note = extract_concise_action_note(text)
+        if concise_note:
+            extracted["planVisitNote"] = concise_note
 
-        # Flag: avoid treating casual past symptom ("dizziness yesterday, feeling better today") as emergency
+        # Priority / Escalation Flag — only escalate when explicitly supported by danger signs / high-risk terms
         casual_resolved = "feeling better" in low or "better today" in low
         emergency = None if casual_resolved else detect_emergency_indicators(text)
         if emergency:
             extracted["planVisitFlag"] = "S"
-        elif "high risk" in low or "high-risk" in low:
+        elif "high risk" in low or "high-risk" in low or "urgent" in low:
             extracted["planVisitFlag"] = "H"
         else:
             extracted["planVisitFlag"] = "N"
 
-    # Compute missing required fields by merging current DOM values + newly extracted values
+    # Stage 5: Validation — compute missing required fields accurately
     missing_fields: List[str] = []
     for f in schema_fields:
         fid = f.get("id")
         if not fid:
             continue
         is_req = bool(f.get("required"))
-        cur_val = str(f.get("current_value") or "").strip()
+        # On visitsRegister / followupsRegister, ignore stale DOM current_value for Beneficiary ID
+        if fid == "planVisitBenId" and form_id in ("visitsRegister", "followupsRegister"):
+            cur_val = ""
+        else:
+            cur_val = str(f.get("current_value") or "").strip()
         new_val = str(extracted.get(fid) or "").strip()
         if is_req and not (new_val or cur_val):
             missing_fields.append(f.get("label") or fid)
 
-    filled_labels = [
-        next((f.get("label") or fid for f in schema_fields if f.get("id") == fid), fid)
-        for fid in extracted
-        if fid not in ("planVisitBenId", "beneficiary_name")
-    ]
-    if filled_labels:
-        tts_summary = f"{', '.join(filled_labels)} have been filled."
-        if missing_fields:
-            tts_summary += f" {', '.join(missing_fields)} still missing."
+    if validation_error:
+        tts_summary = validation_error
     else:
-        tts_summary = "No matching fields were extracted. Please speak clearly or edit fields manually."
+        filled_labels = [
+            next((f.get("label") or fid for f in schema_fields if f.get("id") == fid), fid)
+            for fid in extracted
+            if fid not in ("planVisitBenId", "beneficiary_name", "beneficiary_id")
+        ]
+        if resolved_beneficiary and resolved_beneficiary.get("beneficiary_id") and beneficiary_status == "resolved":
+            filled_labels.insert(0, f"Beneficiary {resolved_beneficiary['display_name']} ({resolved_beneficiary['beneficiary_id']})")
+        if filled_labels:
+            tts_summary = f"{', '.join(filled_labels)} have been filled."
+            if missing_fields:
+                tts_summary += f" {', '.join(missing_fields)} still missing."
+        else:
+            tts_summary = "No matching fields were extracted. Please speak clearly or edit fields manually."
 
     return {
         "success": True,
@@ -375,6 +504,11 @@ def extract_for_form_context(
         "language_code": detected_lang,
         "original_transcript": original_text,
         "translated_transcript": translated_text,
+        "resolved_beneficiary": resolved_beneficiary,
+        "beneficiary_status": beneficiary_status,
+        "mismatch": mismatch,
+        "can_save": can_save,
+        "validation_error": validation_error,
         "fields": extracted,
         "missing_fields": missing_fields,
         "uncertain_fields": uncertain,
